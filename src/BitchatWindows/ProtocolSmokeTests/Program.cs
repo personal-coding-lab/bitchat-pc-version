@@ -101,6 +101,14 @@ if (NostrBip340.Verify(nostrEventId, Convert.FromHexString(nostrIdentity.PublicK
     throw new Exception("tampered BIP-340 Nostr signature accepted");
 Console.WriteLine("BIP-340 Nostr signing round-trip passed.");
 
+var groupKey = Enumerable.Range(0, 32).Select(index => (byte)index).ToArray();
+var groupEnvelope = GroupMessageCrypto.Seal(Enumerable.Repeat((byte)0x42, 16).ToArray(), 7, groupKey, "group hello"u8.ToArray()) ?? throw new Exception("group seal failed");
+var groupWire = groupEnvelope.Encode() ?? throw new Exception("group envelope encode failed");
+if (!GroupMessageEnvelope.TryDecode(groupWire, out var decodedGroup) || decodedGroup is null || !GroupMessageCrypto.TryOpen(decodedGroup, groupKey, out var groupPlaintext) || !groupPlaintext!.SequenceEqual("group hello"u8))
+    throw new Exception("group envelope round trip failed");
+if (GroupMessageCrypto.TryOpen(decodedGroup with { Epoch = 8 }, groupKey, out _)) throw new Exception("group AAD epoch tampering accepted");
+Console.WriteLine("Group envelope ChaCha20-Poly1305 round-trip passed.");
+
 if (Environment.GetEnvironmentVariable("BITCHAT_NOSTR_CONNECT_TEST") == "1")
 {
     using var nostrRelay = new NostrGeoTransport(NostrIdentity.Create());
