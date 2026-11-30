@@ -28,6 +28,15 @@ public sealed class Ed25519PacketSigner
         return packet with { Signature = signer.GenerateSignature() };
     }
 
+    /// <summary>Signs a non-packet canonical protocol value with this device identity.</summary>
+    public byte[] SignDetached(byte[] content)
+    {
+        var signer = new Ed25519Signer();
+        signer.Init(true, _privateKey);
+        signer.BlockUpdate(content, 0, content.Length);
+        return signer.GenerateSignature();
+    }
+
     public static bool Verify(BitchatPacket packet, byte[] publicKey)
     {
         if (packet.Signature is not { Length: 64 } || publicKey.Length != 32) return false;
@@ -36,6 +45,19 @@ public sealed class Ed25519PacketSigner
         {
             var verifier = new Ed25519Signer(); verifier.Init(false, new Ed25519PublicKeyParameters(publicKey, 0));
             verifier.BlockUpdate(signingBytes, 0, signingBytes.Length); return verifier.VerifySignature(packet.Signature);
+        }
+        catch (ArgumentException) { return false; }
+    }
+
+    public static bool VerifyDetached(byte[] signature, byte[] content, byte[] publicKey)
+    {
+        if (signature.Length != 64 || publicKey.Length != 32) return false;
+        try
+        {
+            var verifier = new Ed25519Signer();
+            verifier.Init(false, new Ed25519PublicKeyParameters(publicKey, 0));
+            verifier.BlockUpdate(content, 0, content.Length);
+            return verifier.VerifySignature(signature);
         }
         catch (ArgumentException) { return false; }
     }

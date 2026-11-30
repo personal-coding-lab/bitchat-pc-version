@@ -115,6 +115,35 @@ if (!GroupRoster.TryDecode(rosterWire, out var decodedRoster) || decodedRoster i
     throw new Exception("group roster round trip failed");
 Console.WriteLine("Group roster round-trip passed.");
 
+var groupStateSigner = Ed25519PacketSigner.CreateNew();
+var groupStateContent = GroupStateSigning.Content(
+    Enumerable.Repeat((byte)0x42, 16).ToArray(),
+    7,
+    groupKey,
+    rosterWire,
+    "study-room");
+var groupStateSignature = groupStateSigner.SignDetached(groupStateContent);
+if (!GroupStateSigning.Verify(groupStateSignature, groupStateContent, groupStateSigner.PublicKey))
+    throw new Exception("group state signature rejected");
+groupStateContent[0] ^= 0x01;
+if (GroupStateSigning.Verify(groupStateSignature, groupStateContent, groupStateSigner.PublicKey))
+    throw new Exception("tampered group state accepted");
+Console.WriteLine("Group state signing round-trip passed.");
+
+var groupCreator = Ed25519PacketSigner.CreateNew();
+var groupCreatorFingerprint = Enumerable.Repeat((byte)0x5A, 32).ToArray();
+var signedState = GroupStatePayload.CreateSigned(
+    Enumerable.Repeat((byte)0x33, 16).ToArray(), "study-room", groupKey, 1,
+    [new GroupMember(groupCreatorFingerprint, groupCreator.PublicKey, "Windows")],
+    groupCreatorFingerprint, groupCreator) ?? throw new Exception("group state creation failed");
+var stateWire = signedState.Encode() ?? throw new Exception("group state encoding failed");
+if (!GroupStatePayload.TryDecode(stateWire, out var decodedState) || decodedState is null || !decodedState.VerifyCreatorSignature())
+    throw new Exception("group state payload round trip failed");
+stateWire[^1] ^= 0x01;
+if (!GroupStatePayload.TryDecode(stateWire, out decodedState) || decodedState is null || decodedState.VerifyCreatorSignature())
+    throw new Exception("tampered group state accepted");
+Console.WriteLine("Group state payload round-trip passed.");
+
 if (Environment.GetEnvironmentVariable("BITCHAT_NOSTR_CONNECT_TEST") == "1")
 {
     using var nostrRelay = new NostrGeoTransport(NostrIdentity.Create());
