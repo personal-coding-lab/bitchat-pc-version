@@ -91,8 +91,9 @@ if (largeComplete is null || !BinaryProtocol.TryDecode(largeComplete, out var la
 Console.WriteLine("V2 encrypted-media fragment round-trip passed.");
 
 var nostrIdentity = NostrIdentity.FromPrivateKey(Hex("0000000000000000000000000000000000000000000000000000000000000003"));
-var nostrEventId = System.Security.Cryptography.SHA256.HashData("nostr-geohash-event"u8);
+var nostrEventId = new byte[32];
 var nostrSignature = NostrBip340.Sign(nostrEventId, nostrIdentity.PrivateKey, new byte[32]);
+ExpectEqual(nostrSignature, "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0", "BIP-340 official vector 0 signature");
 if (!NostrBip340.Verify(nostrEventId, Convert.FromHexString(nostrIdentity.PublicKeyHex), nostrSignature))
     throw new Exception("BIP-340 Nostr signature rejected");
 nostrSignature[0] ^= 0x01;
