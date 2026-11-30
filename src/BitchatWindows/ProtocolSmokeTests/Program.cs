@@ -100,3 +100,12 @@ nostrSignature[0] ^= 0x01;
 if (NostrBip340.Verify(nostrEventId, Convert.FromHexString(nostrIdentity.PublicKeyHex), nostrSignature))
     throw new Exception("tampered BIP-340 Nostr signature accepted");
 Console.WriteLine("BIP-340 Nostr signing round-trip passed.");
+
+if (Environment.GetEnvironmentVariable("BITCHAT_NOSTR_CONNECT_TEST") == "1")
+{
+    using var nostrRelay = new NostrGeoTransport(NostrIdentity.Create());
+    await nostrRelay.ConnectAsync();
+    if (!nostrRelay.IsConnected) throw new Exception("Nostr relay connection did not reach the open state");
+    await nostrRelay.DisconnectAsync();
+    Console.WriteLine("Nostr relay connect/disconnect passed.");
+}

@@ -15,6 +15,7 @@ public sealed class NostrGeoTransport : IDisposable
     private Task? _receiveTask;
     private string? _subscriptionId;
     private bool _disposed;
+    private static readonly string[] DefaultRelays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://offchain.pub"];
     public event Action<string>? StatusChanged;
     public event Action<NostrGeoMessage>? MessageReceived;
     public bool IsConnected => _socket?.State == WebSocketState.Open;
@@ -22,23 +23,39 @@ public sealed class NostrGeoTransport : IDisposable
 
     public NostrGeoTransport(NostrIdentity identity) => _identity = identity;
 
-    public async Task ConnectAsync(string relay = "wss://relay.damus.io")
+    public async Task ConnectAsync(string? relay = null)
     {
         ThrowIfDisposed();
-        if (!Uri.TryCreate(relay, UriKind.Absolute, out var uri) || uri.Scheme is not ("wss" or "ws")) throw new ArgumentException("Relay URL must be ws:// or wss://.", nameof(relay));
         await DisconnectAsync();
-        var socket = new ClientWebSocket(); socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(30);
-        try
+        var candidates = relay is null ? DefaultRelays : [relay];
+        Exception? lastError = null;
+        foreach (var candidate in candidates)
         {
-            StatusChanged?.Invoke($"Nostr connecting to {uri.Host}…");
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            await socket.ConnectAsync(uri, timeout.Token);
-            _socket = socket;
-            _receiveCancellation = new CancellationTokenSource();
-            _receiveTask = ReceiveLoopAsync(socket, _receiveCancellation.Token);
-            StatusChanged?.Invoke($"Nostr connected to {uri.Host}");
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri) || uri.Scheme is not ("wss" or "ws"))
+            {
+                if (relay is not null) throw new ArgumentException("Relay URL must be ws:// or wss://.", nameof(relay));
+                continue;
+            }
+            var socket = new ClientWebSocket(); socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(30);
+            try
+            {
+                StatusChanged?.Invoke($"Nostr connecting to {uri.Host}…");
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await socket.ConnectAsync(uri, timeout.Token);
+                _socket = socket;
+                _receiveCancellation = new CancellationTokenSource();
+                _receiveTask = ReceiveLoopAsync(socket, _receiveCancellation.Token);
+                StatusChanged?.Invoke($"Nostr connected to {uri.Host}");
+                return;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                socket.Dispose();
+                DiagnosticLog.Write($"Nostr relay {uri.Host} unavailable: {ex.Message}");
+            }
         }
-        catch { socket.Dispose(); throw; }
+        throw new InvalidOperationException("No configured Nostr relay could be connected.", lastError);
     }
 
     public async Task SubscribeAsync(string geohash)
