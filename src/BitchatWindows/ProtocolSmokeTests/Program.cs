@@ -109,6 +109,12 @@ if (!GroupMessageEnvelope.TryDecode(groupWire, out var decodedGroup) || decodedG
 if (GroupMessageCrypto.TryOpen(decodedGroup with { Epoch = 8 }, groupKey, out _)) throw new Exception("group AAD epoch tampering accepted");
 Console.WriteLine("Group envelope ChaCha20-Poly1305 round-trip passed.");
 
+var rosterInput = new[] { new GroupMember(Enumerable.Repeat((byte)1, 32).ToArray(), Enumerable.Repeat((byte)2, 32).ToArray(), "Windows") };
+var rosterWire = GroupRoster.Encode(rosterInput) ?? throw new Exception("group roster encode failed");
+if (!GroupRoster.TryDecode(rosterWire, out var decodedRoster) || decodedRoster is null || decodedRoster.Count != 1 || decodedRoster[0].Nickname != "Windows")
+    throw new Exception("group roster round trip failed");
+Console.WriteLine("Group roster round-trip passed.");
+
 if (Environment.GetEnvironmentVariable("BITCHAT_NOSTR_CONNECT_TEST") == "1")
 {
     using var nostrRelay = new NostrGeoTransport(NostrIdentity.Create());
