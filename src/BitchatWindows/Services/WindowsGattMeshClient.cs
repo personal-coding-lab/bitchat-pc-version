@@ -17,12 +17,15 @@ public sealed class WindowsGattMeshClient : IDisposable
     private GattDeviceService? _service;
     private GattCharacteristic? _characteristic;
     private int _connectionGeneration;
+    private int _linkLost;
     private bool _disposed;
     public ulong? ConnectedAddress { get; private set; }
     public bool IsConnected => _characteristic is not null;
 
     public event Action<string>? StatusChanged;
     public event Action<byte[]>? FrameReceived;
+    /// <summary>Raised when an established mesh link can no longer carry frames.</summary>
+    public event Action<ulong>? ConnectionLost;
 
     public async Task ConnectAsync(ulong address, BluetoothAddressType addressType = BluetoothAddressType.Public)
     {
@@ -61,9 +64,11 @@ public sealed class WindowsGattMeshClient : IDisposable
                 return;
             }
             _device = device; device = null;
+            _device.ConnectionStatusChanged += OnConnectionStatusChanged;
             _service = service;
             _characteristic = characteristic;
             ConnectedAddress = address;
+            Volatile.Write(ref _linkLost, 0);
             StatusChanged?.Invoke($"Connected to {_device.Name ?? address.ToString("X12")} · {configuration.ToString().ToLowerInvariant()} enabled");
         }
         catch (Exception ex) { StatusChanged?.Invoke($"BLE connection failed: {ex.Message}"); }
@@ -72,11 +77,20 @@ public sealed class WindowsGattMeshClient : IDisposable
 
     public async Task<bool> SendFrameAsync(byte[] frame)
     {
-        if (_characteristic is null || frame.Length == 0) return false;
-        var result = await _characteristic.WriteValueWithResultAsync(CryptographicBuffer.CreateFromByteArray(frame), GattWriteOption.WriteWithoutResponse);
-        if (result.Status == GattCommunicationStatus.Success) return true;
-        StatusChanged?.Invoke($"Frame write failed: {result.Status}");
-        return false;
+        var characteristic = _characteristic;
+        if (characteristic is null || frame.Length == 0) return false;
+        try
+        {
+            var result = await characteristic.WriteValueWithResultAsync(CryptographicBuffer.CreateFromByteArray(frame), GattWriteOption.WriteWithoutResponse);
+            if (result.Status == GattCommunicationStatus.Success) return true;
+            HandleConnectionLost($"Frame write failed: {result.Status}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            HandleConnectionLost($"Frame write failed: {ex.Message}");
+            return false;
+        }
     }
 
     private void OnValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
@@ -87,6 +101,21 @@ public sealed class WindowsGattMeshClient : IDisposable
         FrameReceived?.Invoke(frame);
     }
 
+    private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
+    {
+        if (sender.ConnectionStatus == BluetoothConnectionStatus.Disconnected) HandleConnectionLost("BLE peer disconnected");
+    }
+
+    private void HandleConnectionLost(string reason)
+    {
+        if (Interlocked.Exchange(ref _linkLost, 1) != 0) return;
+        var address = ConnectedAddress;
+        StatusChanged?.Invoke(reason);
+        if (address is null) return;
+        _ = DisconnectAsync();
+        ConnectionLost?.Invoke(address.Value);
+    }
+
     public Task DisconnectAsync()
     {
         Interlocked.Increment(ref _connectionGeneration);
@@ -94,6 +123,7 @@ public sealed class WindowsGattMeshClient : IDisposable
         _characteristic = null;
         _service?.Dispose();
         _service = null;
+        if (_device is not null) _device.ConnectionStatusChanged -= OnConnectionStatusChanged;
         _device?.Dispose();
         _device = null;
         ConnectedAddress = null;

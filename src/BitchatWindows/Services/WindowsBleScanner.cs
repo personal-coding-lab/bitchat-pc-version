@@ -86,6 +86,16 @@ public sealed class WindowsBleScanner : IDisposable
         BitchatDeviceDiscovered?.Invoke(device);
     }
 
+    /// <summary>Lets a dropped mesh link be discovered again without waiting for debounce expiry.</summary>
+    public void AllowRediscovery(ulong address)
+    {
+        lock (_probeGate)
+        {
+            _probedAddresses.Remove(address);
+            _publishedAddresses.Remove(address);
+        }
+    }
+
     private void OnStopped(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementWatcherStoppedEventArgs args) =>
         StatusChanged?.Invoke($"Scan stopped: {args.Error}");
 

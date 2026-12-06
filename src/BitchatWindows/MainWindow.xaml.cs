@@ -77,6 +77,12 @@ public partial class MainWindow : Window
             _ = ConnectMeshPeerAsync(device);
         };
         _meshClient.StatusChanged += status => DiagnosticLog.Write($"BLE client: {status}");
+        _meshClient.ConnectionLost += address =>
+        {
+            lock (_meshConnectionGate) _meshConnectionAttempts.Remove(address);
+            _scanner.AllowRediscovery(address);
+            DiagnosticLog.Write($"BLE mesh link lost; rediscovery re-enabled for {address:X12}");
+        };
         _meshClient.FrameReceived += frame => Dispatcher.Invoke(() => HandleIncomingFrame(frame));
         _relayProbe.StatusChanged += status => DiagnosticLog.Write($"Nostr relay: {status}");
         Loaded += async (_, _) => { await _meshHost.StartAsync(); await _scanner.StartAsync(); await SendAnnounceAsync(); };
