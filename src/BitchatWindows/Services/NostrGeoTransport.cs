@@ -16,6 +16,9 @@ public sealed class NostrGeoTransport : IDisposable
     private Task? _receiveTask;
     private string? _subscriptionId;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingPublishes = new(StringComparer.Ordinal);
+    private readonly object _eventDeduplicationGate = new();
+    private readonly HashSet<string> _recentEventIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> _recentEventOrder = [];
     private bool _disposed;
     private static readonly string[] DefaultRelays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://offchain.pub"];
     public event Action<string>? StatusChanged;
@@ -85,6 +88,7 @@ public sealed class NostrGeoTransport : IDisposable
             ["sig"] = Convert.ToHexString(NostrBip340.Sign(id, _identity.PrivateKey)).ToLowerInvariant()
         };
         var eventId = (string)eventObject["id"];
+        RememberEvent(eventId); // suppress a relay echo after the UI renders the acknowledged local message
         var acknowledgement = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pendingPublishes.TryAdd(eventId, acknowledgement)) throw new InvalidOperationException("Duplicate Nostr event ID.");
         try
@@ -129,8 +133,8 @@ public sealed class NostrGeoTransport : IDisposable
             if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() < 2) return;
             if (root[0].GetString() == "OK" && root.GetArrayLength() >= 3)
             {
-                var eventId = root[1].GetString();
-                if (eventId is not null && _pendingPublishes.TryGetValue(eventId, out var acknowledgement))
+                var acknowledgedEventId = root[1].GetString();
+                if (acknowledgedEventId is not null && _pendingPublishes.TryGetValue(acknowledgedEventId, out var acknowledgement))
                     acknowledgement.TrySetResult(root[2].ValueKind == JsonValueKind.True);
                 return;
             }
@@ -139,7 +143,8 @@ public sealed class NostrGeoTransport : IDisposable
             if (!eventJson.TryGetProperty("kind", out var kind) || kind.GetInt32() != 20_000 || !eventJson.TryGetProperty("content", out var content) || !eventJson.TryGetProperty("pubkey", out var pubkey) || !eventJson.TryGetProperty("id", out var id) || !eventJson.TryGetProperty("sig", out var sig)) return;
             var tags = eventJson.TryGetProperty("tags", out var tagNode) && tagNode.ValueKind == JsonValueKind.Array ? tagNode.EnumerateArray().Select(tag => tag.EnumerateArray().Select(value => value.GetString() ?? string.Empty).ToArray()).ToArray() : [];
             var geohash = tags.FirstOrDefault(tag => tag.Length == 2 && tag[0] == "g")?[1];
-            if (string.IsNullOrWhiteSpace(geohash) || !VerifyEvent(eventJson, id.GetString(), pubkey.GetString(), sig.GetString(), tags)) return;
+            var eventId = id.GetString();
+            if (string.IsNullOrWhiteSpace(geohash) || !VerifyEvent(eventJson, eventId, pubkey.GetString(), sig.GetString(), tags) || !RememberEvent(eventId!)) return;
             var nickname = tags.FirstOrDefault(tag => tag.Length == 2 && tag[0] == "n")?[1] ?? pubkey.GetString()![..12];
             MessageReceived?.Invoke(new NostrGeoMessage(geohash, nickname, content.GetString() ?? string.Empty, pubkey.GetString()!));
         }
@@ -163,6 +168,17 @@ public sealed class NostrGeoTransport : IDisposable
     {
         var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value));
         await _socket!.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
+    }
+
+    private bool RememberEvent(string eventId)
+    {
+        lock (_eventDeduplicationGate)
+        {
+            if (!_recentEventIds.Add(eventId)) return false;
+            _recentEventOrder.Enqueue(eventId);
+            while (_recentEventOrder.Count > 1_000) _recentEventIds.Remove(_recentEventOrder.Dequeue());
+            return true;
+        }
     }
     private static void ValidateGeohash(string value)
     {
