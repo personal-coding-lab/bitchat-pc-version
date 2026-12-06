@@ -676,6 +676,14 @@ public partial class MainWindow : Window
         if (_nostrTransport is null || string.IsNullOrWhiteSpace(_geohashChannel)) { AddSystemMessage("join a geohash first: /geo <geohash>"); return; }
         try
         {
+            // A relay can close an otherwise healthy WebSocket at any time.
+            // Reconnect and replace the subscription before attempting the
+            // user-visible send so it is not reported as a mesh failure.
+            if (!_nostrTransport.IsConnected)
+            {
+                await _nostrTransport.ConnectAsync();
+                await _nostrTransport.SubscribeAsync(_geohashChannel);
+            }
             await _nostrTransport.PublishAsync(_geohashChannel, _preferences.Nickname, content.Trim());
             AddRoomMessage("geo-" + _geohashChannel, $"[geo] You  ·  {content.Trim()}");
         }
