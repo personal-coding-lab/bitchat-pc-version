@@ -144,6 +144,14 @@ if (!GroupStatePayload.TryDecode(stateWire, out decodedState) || decodedState is
     throw new Exception("tampered group state accepted");
 Console.WriteLine("Group state payload round-trip passed.");
 
+var signedGroupMessage = GroupMessagePayload.Seal("signed group hello", Guid.NewGuid().ToString(), "Windows", groupCreator,
+    1_700_000_000_000, Enumerable.Repeat((byte)0x33, 16).ToArray(), 1, groupKey) ?? throw new Exception("signed group message sealing failed");
+if (!GroupMessagePayload.TryOpen(signedGroupMessage, groupKey, out var openedGroupMessage) || openedGroupMessage?.Content != "signed group hello")
+    throw new Exception("signed group message round trip failed");
+if (GroupMessagePayload.TryOpen(signedGroupMessage, Enumerable.Repeat((byte)0x44, 32).ToArray(), out _))
+    throw new Exception("group message opened with wrong key");
+Console.WriteLine("Signed group-message round-trip passed.");
+
 if (Environment.GetEnvironmentVariable("BITCHAT_NOSTR_CONNECT_TEST") == "1")
 {
     using var nostrRelay = new NostrGeoTransport(NostrIdentity.Create());
