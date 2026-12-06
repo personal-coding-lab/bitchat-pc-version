@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.IO;
 using System.Text;
@@ -14,6 +15,7 @@ public sealed class NostrGeoTransport : IDisposable
     private CancellationTokenSource? _receiveCancellation;
     private Task? _receiveTask;
     private string? _subscriptionId;
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingPublishes = new(StringComparer.Ordinal);
     private bool _disposed;
     private static readonly string[] DefaultRelays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://offchain.pub"];
     public event Action<string>? StatusChanged;
@@ -82,8 +84,18 @@ public sealed class NostrGeoTransport : IDisposable
             ["kind"] = 20_000, ["tags"] = tags, ["content"] = content,
             ["sig"] = Convert.ToHexString(NostrBip340.Sign(id, _identity.PrivateKey)).ToLowerInvariant()
         };
-        await SendAsync(new object[] { "EVENT", eventObject });
-        StatusChanged?.Invoke("Nostr geohash message submitted to relay");
+        var eventId = (string)eventObject["id"];
+        var acknowledgement = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pendingPublishes.TryAdd(eventId, acknowledgement)) throw new InvalidOperationException("Duplicate Nostr event ID.");
+        try
+        {
+            await SendAsync(new object[] { "EVENT", eventObject });
+            if (await Task.WhenAny(acknowledgement.Task, Task.Delay(TimeSpan.FromSeconds(12))) != acknowledgement.Task)
+                throw new TimeoutException("The Nostr relay did not acknowledge the event within 12 seconds.");
+            if (!await acknowledgement.Task) throw new InvalidOperationException("The Nostr relay rejected the event.");
+            StatusChanged?.Invoke("Nostr geohash message accepted by relay");
+        }
+        finally { _pendingPublishes.TryRemove(eventId, out _); }
     }
 
     private async Task ReceiveLoopAsync(ClientWebSocket socket, CancellationToken cancellationToken)
@@ -114,7 +126,15 @@ public sealed class NostrGeoTransport : IDisposable
         {
             using var doc = JsonDocument.Parse(frame);
             var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() < 3 || root[0].GetString() != "EVENT" || _subscriptionId is null || root[1].GetString() != _subscriptionId) return;
+            if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() < 2) return;
+            if (root[0].GetString() == "OK" && root.GetArrayLength() >= 3)
+            {
+                var eventId = root[1].GetString();
+                if (eventId is not null && _pendingPublishes.TryGetValue(eventId, out var acknowledgement))
+                    acknowledgement.TrySetResult(root[2].ValueKind == JsonValueKind.True);
+                return;
+            }
+            if (root.GetArrayLength() < 3 || root[0].GetString() != "EVENT" || _subscriptionId is null || root[1].GetString() != _subscriptionId) return;
             var eventJson = root[2];
             if (!eventJson.TryGetProperty("kind", out var kind) || kind.GetInt32() != 20_000 || !eventJson.TryGetProperty("content", out var content) || !eventJson.TryGetProperty("pubkey", out var pubkey) || !eventJson.TryGetProperty("id", out var id) || !eventJson.TryGetProperty("sig", out var sig)) return;
             var tags = eventJson.TryGetProperty("tags", out var tagNode) && tagNode.ValueKind == JsonValueKind.Array ? tagNode.EnumerateArray().Select(tag => tag.EnumerateArray().Select(value => value.GetString() ?? string.Empty).ToArray()).ToArray() : [];
@@ -154,6 +174,8 @@ public sealed class NostrGeoTransport : IDisposable
         _receiveCancellation?.Cancel();
         if (_socket is { State: WebSocketState.Open } socket) { try { await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "closing", CancellationToken.None); } catch { } }
         _socket?.Dispose(); _socket = null; _receiveCancellation?.Dispose(); _receiveCancellation = null; _receiveTask = null; _subscriptionId = null;
+        foreach (var pending in _pendingPublishes.Values) pending.TrySetCanceled();
+        _pendingPublishes.Clear();
     }
     public void Dispose() { if (_disposed) return; DisconnectAsync().GetAwaiter().GetResult(); _disposed = true; }
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
