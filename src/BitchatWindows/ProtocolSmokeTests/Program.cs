@@ -152,6 +152,23 @@ if (GroupMessagePayload.TryOpen(signedGroupMessage, Enumerable.Repeat((byte)0x44
     throw new Exception("group message opened with wrong key");
 Console.WriteLine("Signed group-message round-trip passed.");
 
+var storePath = Path.Combine(Path.GetTempPath(), "bitchat-group-store-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var testGroupStore = new GroupStore(storePath);
+    var storedGroup = testGroupStore.Create("persistent-group", new GroupMember(groupCreatorFingerprint, groupCreator.PublicKey, "Windows"))
+        ?? throw new Exception("group store creation failed");
+    var reloadedGroupStore = new GroupStore(storePath);
+    if (!reloadedGroupStore.TryGet(storedGroup.GroupId, out var reloadedGroup) || reloadedGroup is null ||
+        !reloadedGroup.Key.SequenceEqual(storedGroup.Key) || reloadedGroup.Name != "persistent-group")
+        throw new Exception("DPAPI group store reload failed");
+    var takeover = storedGroup with { CreatorFingerprint = Enumerable.Repeat((byte)0xFF, 32).ToArray(), Members = [new GroupMember(Enumerable.Repeat((byte)0xFF, 32).ToArray(), groupCreator.PublicKey, "attacker")] };
+    if (reloadedGroupStore.Upsert(takeover)) throw new Exception("group store creator takeover accepted");
+    if (!reloadedGroupStore.Remove(storedGroup.GroupId)) throw new Exception("group store removal failed");
+}
+finally { if (File.Exists(storePath)) File.Delete(storePath); }
+Console.WriteLine("DPAPI group-store round-trip passed.");
+
 if (Environment.GetEnvironmentVariable("BITCHAT_NOSTR_CONNECT_TEST") == "1")
 {
     using var nostrRelay = new NostrGeoTransport(NostrIdentity.Create());

@@ -22,6 +22,7 @@ public partial class MainWindow : Window
     private readonly LocalIdentityStore _identityStore = new();
     private readonly NostrIdentityStore _nostrIdentityStore = new();
     private readonly ChatPreferencesStore _preferencesStore = new();
+    private readonly GroupStore _groupStore = new();
     private LocalIdentity? _identity;
     private NostrGeoTransport? _nostrTransport;
     private string? _geohashChannel;
@@ -163,7 +164,7 @@ public partial class MainWindow : Window
     {
         if (packet.Ttl <= 1) return;
         if (packet.RecipientId is not null && packet.Type is not (BitchatMessageType.Ping or BitchatMessageType.Pong)) return;
-        if (packet.RecipientId is null && packet.Type is not (BitchatMessageType.Announce or BitchatMessageType.Message or BitchatMessageType.Fragment)) return;
+        if (packet.RecipientId is null && packet.Type is not (BitchatMessageType.Announce or BitchatMessageType.Message or BitchatMessageType.GroupMessage or BitchatMessageType.Fragment)) return;
         await BroadcastPacketAsync(packet with { Ttl = (byte)(packet.Ttl - 1) });
     }
 
@@ -241,6 +242,19 @@ public partial class MainWindow : Window
             _gossipSync.Store(packet);
             return true;
         }
+        if (packet.Type == BitchatMessageType.GroupMessage)
+        {
+            if (!GroupMessageEnvelope.TryDecode(packet.Payload, out var envelope) || envelope is null ||
+                !_groupStore.TryGet(envelope.GroupId, out var group) || group is null || group.Epoch != envelope.Epoch ||
+                !GroupMessagePayload.TryOpen(envelope, group.Key, out var message) || message is null ||
+                !group.Members.Any(member => member.SigningKey.SequenceEqual(message.SenderSigningKey)))
+            {
+                DiagnosticLog.Write("Dropped invalid or unauthorized group message");
+                return false;
+            }
+            AddRoomMessage(GroupRoom(group), $"[group] {message.SenderNickname}  ·  {message.Content}");
+            return true;
+        }
         if (packet.Type == BitchatMessageType.RequestSync)
         {
             _ = RespondToSyncRequestAsync(packet);
@@ -291,6 +305,8 @@ public partial class MainWindow : Window
                 AddRoomMessage(_preferences.ActiveRoom, $"[private] {peer.Nickname}  ·  {message.Content}");
                 _ = SendSecureAckAsync(peer, message.MessageId, 0x03);
             }
+            else if (plaintext[0] is 0x06 or 0x07)
+                HandleIncomingGroupState(peer, plaintext.AsSpan(1));
             else if (plaintext[0] is 0x20 or 0x09 && PrivateFilePayload.TryDecode(plaintext.AsSpan(1), out var file) && file is not null)
                 SaveIncomingPrivateFile(peer, file);
             else if (plaintext[0] is 0x02 or 0x03 && TryReadAckId(plaintext.AsSpan(1), out var acknowledgedId))
@@ -411,6 +427,83 @@ public partial class MainWindow : Window
         if (!await BroadcastPacketAsync(packet)) DiagnosticLog.Write($"Private acknowledgement was not sent to {peer.Id}");
     }
 
+    private void HandleIncomingGroupState(MeshPeer sender, ReadOnlySpan<byte> payload)
+    {
+        if (_identity is null || !GroupStatePayload.TryDecode(payload, out var state) || state is null || !state.VerifyCreatorSignature())
+        {
+            DiagnosticLog.Write("Dropped invalid signed group state");
+            return;
+        }
+        var creator = state.Members.FirstOrDefault(member => member.Fingerprint.SequenceEqual(state.CreatorFingerprint));
+        var myFingerprint = SHA256.HashData(_identity.X25519PublicKey);
+        if (creator is null || !creator.SigningKey.SequenceEqual(sender.SigningPublicKey) ||
+            !state.CreatorFingerprint.SequenceEqual(Convert.FromHexString(PeerRegistry.Fingerprint(sender))) ||
+            !state.Members.Any(member => member.Fingerprint.SequenceEqual(myFingerprint)))
+        {
+            DiagnosticLog.Write("Dropped group state not authorized for this device");
+            return;
+        }
+        var group = new StoredGroup(state.GroupId, state.Name, state.Epoch, state.Members, state.CreatorFingerprint, state.Key);
+        if (!_groupStore.Upsert(group)) { DiagnosticLog.Write("Rejected group state due to creator pinning"); return; }
+        AddRoomMessage(GroupRoom(group), $"System  ·  joined group #{group.Name}");
+        DiagnosticLog.Write($"Accepted signed group state for {Convert.ToHexString(group.GroupId)}");
+    }
+
+    private async Task CreateGroupAsync(string name)
+    {
+        if (_identity is null) { AddSystemMessage("identity unavailable"); return; }
+        var normalized = NormalizeGroupName(name);
+        if (normalized is null) { AddSystemMessage("usage: /group <1–64 character name>"); return; }
+        var fingerprint = SHA256.HashData(_identity.X25519PublicKey);
+        var creator = new GroupMember(fingerprint, _identity.Ed25519PublicKey, _preferences.Nickname);
+        var group = _groupStore.Create(normalized, creator);
+        if (group is null) { AddSystemMessage("group could not be created"); return; }
+        SwitchRoom(GroupRoom(group));
+        AddSystemMessage($"created private group #{group.Name}; invite using /ginvite {group.Name} <peer>");
+    }
+
+    private async Task SendGroupMessageAsync(string arguments)
+    {
+        if (_identity is null) { AddSystemMessage("identity unavailable"); return; }
+        var parts = arguments.Split(' ', 2, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2 || !TryFindGroup(parts[0], out var group) || group is null)
+        {
+            AddSystemMessage("usage: /gmsg <group-name|group-id> <message>"); return;
+        }
+        var envelope = GroupMessagePayload.Seal(parts[1], Guid.NewGuid().ToString(), _preferences.Nickname, _identity.PacketSigner,
+            (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), group.GroupId, group.Epoch, group.Key);
+        if (envelope?.Encode() is not { } payload) { AddSystemMessage("group message could not be encoded"); return; }
+        var packet = new BitchatPacket(BitchatMessageType.GroupMessage, _identity.PeerId, null, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), payload, null, 7);
+        if (!await BroadcastPacketAsync(packet)) { AddSystemMessage("group message not sent: no BitChat BLE link available"); return; }
+        AddRoomMessage(GroupRoom(group), $"You  ·  {parts[1]}");
+    }
+
+    private async Task InviteToGroupAsync(string arguments)
+    {
+        if (_identity is null) { AddSystemMessage("identity unavailable"); return; }
+        var parts = arguments.Split(' ', 2, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2 || !TryFindGroup(parts[0], out var group) || group is null || !_peerRegistry.TryFind(parts[1], out var peer) || peer is null)
+        { AddSystemMessage("usage: /ginvite <group-name|group-id> <peer>"); return; }
+        if (!group.CreatorFingerprint.SequenceEqual(SHA256.HashData(_identity.X25519PublicKey))) { AddSystemMessage("only the group creator can invite members"); return; }
+        var fingerprint = SHA256.HashData(peer.NoisePublicKey);
+        var members = group.Members.Where(member => !member.Fingerprint.SequenceEqual(fingerprint)).Append(new GroupMember(fingerprint, peer.SigningPublicKey, peer.Nickname)).ToArray();
+        if (members.Length > 16) { AddSystemMessage("group member limit is 16"); return; }
+        var updated = group with { Members = members };
+        var state = GroupStatePayload.CreateSigned(updated.GroupId, updated.Name, updated.Key, updated.Epoch, updated.Members,
+            updated.CreatorFingerprint, _identity.PacketSigner);
+        if (state?.Encode() is not { } body || !_groupStore.Upsert(updated)) { AddSystemMessage("group invite could not be created"); return; }
+        await SendOrQueueSecurePayloadAsync(peer, [0x06, .. body], $"[group invite → {peer.Nickname}]  ·  #{updated.Name}");
+    }
+
+    private bool TryFindGroup(string nameOrId, out StoredGroup? group)
+    {
+        var query = nameOrId.Trim().TrimStart('#');
+        group = _groupStore.Snapshot().FirstOrDefault(item => item.Name.Equals(query, StringComparison.OrdinalIgnoreCase) || Convert.ToHexString(item.GroupId).Equals(query, StringComparison.OrdinalIgnoreCase));
+        return group is not null;
+    }
+
+    private static string GroupRoom(StoredGroup group) => "group-" + Convert.ToHexString(group.GroupId).ToLowerInvariant();
+
     private async Task SendHandshakeReplyAndFlushAsync(BitchatPacket reply, byte[] peerId)
     {
         await BroadcastPacketAsync(reply);
@@ -506,8 +599,21 @@ public partial class MainWindow : Window
             case "geopub":
                 AddSystemMessage(_nostrTransport is null ? "Nostr identity unavailable" : $"Nostr public key: {_nostrTransport.PublicKey}");
                 break;
+            case "group":
+                await CreateGroupAsync(argument);
+                break;
+            case "groups":
+                var groups = _groupStore.Snapshot();
+                AddSystemMessage(groups.Count == 0 ? "no private groups" : $"groups: {string.Join(", ", groups.Select(group => $"#{group.Name} ({group.Members.Count})"))}");
+                break;
+            case "gmsg":
+                await SendGroupMessageAsync(argument);
+                break;
+            case "ginvite":
+                await InviteToGroupAsync(argument);
+                break;
             case "help":
-                AddSystemMessage("commands: /id <name>, /room <name> (or /join), /rooms, /leave, /who, /msg <name> <message>, /file <name> <path>, /ping <name>, /geo <geohash|off>, /geosay <message>, /geopub, /block <name|peer-id>, /unblock <name|peer-id>, /blocks");
+                AddSystemMessage("commands: /id <name>, /room <name> (or /join), /rooms, /leave, /who, /msg <name> <message>, /file <name> <path>, /ping <name>, /group <name>, /groups, /ginvite <group> <peer>, /gmsg <group> <message>, /geo <geohash|off>, /geosay <message>, /geopub, /block <name|peer-id>, /unblock <name|peer-id>, /blocks");
                 break;
             default:
                 AddSystemMessage($"unknown command: /{command} — type /help");
@@ -630,6 +736,11 @@ public partial class MainWindow : Window
     {
         var room = value.Trim().TrimStart('#');
         return room.Length is > 0 and <= 32 && room.All(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_') ? room.ToLowerInvariant() : null;
+    }
+    private static string? NormalizeGroupName(string value)
+    {
+        var name = value.Trim().TrimStart('#');
+        return name.Length is > 0 and <= 64 && name.All(ch => !char.IsControl(ch)) ? name : null;
     }
 
     private void SaveIncomingPrivateFile(MeshPeer peer, PrivateFilePayload file)
