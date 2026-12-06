@@ -501,6 +501,39 @@ public partial class MainWindow : Window
         await SendOrQueueSecurePayloadAsync(peer, [0x06, .. body], $"[group invite → {peer.Nickname}]  ·  #{updated.Name}");
     }
 
+    private async Task RemoveFromGroupAsync(string arguments)
+    {
+        if (_identity is null) { AddSystemMessage("identity unavailable"); return; }
+        var parts = arguments.Split(' ', 2, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2 || !TryFindGroup(parts[0], out var group) || group is null)
+        { AddSystemMessage("usage: /gremove <group-name|group-id> <member>"); return; }
+        if (!group.CreatorFingerprint.SequenceEqual(SHA256.HashData(_identity.X25519PublicKey))) { AddSystemMessage("only the group creator can remove members"); return; }
+        var target = group.Members.FirstOrDefault(member => member.Nickname.Equals(parts[1], StringComparison.OrdinalIgnoreCase) ||
+            Convert.ToHexString(member.Fingerprint).Equals(parts[1].Trim().TrimStart('@'), StringComparison.OrdinalIgnoreCase));
+        if (target is null || target.Fingerprint.SequenceEqual(group.CreatorFingerprint)) { AddSystemMessage("member not found, or cannot remove the group creator"); return; }
+        var members = group.Members.Where(member => !member.Fingerprint.SequenceEqual(target.Fingerprint)).ToArray();
+        var rotated = group with { Members = members, Epoch = group.Epoch + 1, Key = RandomNumberGenerator.GetBytes(32) };
+        var state = GroupStatePayload.CreateSigned(rotated.GroupId, rotated.Name, rotated.Key, rotated.Epoch, rotated.Members,
+            rotated.CreatorFingerprint, _identity.PacketSigner);
+        if (state?.Encode() is not { } body || !_groupStore.Upsert(rotated)) { AddSystemMessage("group key rotation failed"); return; }
+        foreach (var member in rotated.Members.Where(member => !member.Fingerprint.SequenceEqual(rotated.CreatorFingerprint)))
+        {
+            if (_peerRegistry.TryFindBySigningKey(member.SigningKey, out var peer) && peer is not null)
+                await SendOrQueueSecurePayloadAsync(peer, [0x07, .. body], $"[group key update → {peer.Nickname}]  ·  #{rotated.Name}");
+        }
+        AddSystemMessage($"removed {target.Nickname}; group key rotated to epoch {rotated.Epoch}");
+    }
+
+    private void LeaveGroup(string argument)
+    {
+        if (!TryFindGroup(argument, out var group) || group is null) { AddSystemMessage("usage: /gleave <group-name|group-id>"); return; }
+        if (_groupStore.Remove(group.GroupId))
+        {
+            if (_preferences.ActiveRoom.Equals(GroupRoom(group), StringComparison.OrdinalIgnoreCase)) SwitchRoom("bluetooth");
+            AddSystemMessage($"left private group #{group.Name}");
+        }
+    }
+
     private bool TryFindGroup(string nameOrId, out StoredGroup? group)
     {
         var query = nameOrId.Trim().TrimStart('#');
@@ -618,8 +651,14 @@ public partial class MainWindow : Window
             case "ginvite":
                 await InviteToGroupAsync(argument);
                 break;
+            case "gremove":
+                await RemoveFromGroupAsync(argument);
+                break;
+            case "gleave":
+                LeaveGroup(argument);
+                break;
             case "help":
-                AddSystemMessage("commands: /id <name>, /room <name> (or /join), /rooms, /leave, /who, /msg <name> <message>, /file <name> <path>, /ping <name>, /group <name>, /groups, /ginvite <group> <peer>, /gmsg <group> <message>, /geo <geohash|off>, /geosay <message>, /geopub, /block <name|peer-id>, /unblock <name|peer-id>, /blocks");
+                AddSystemMessage("commands: /id <name>, /room <name> (or /join), /rooms, /leave, /who, /msg <name> <message>, /file <name> <path>, /ping <name>, /group <name>, /groups, /ginvite <group> <peer>, /gremove <group> <peer>, /gleave <group>, /gmsg <group> <message>, /geo <geohash|off>, /geosay <message>, /geopub, /block <name|peer-id>, /unblock <name|peer-id>, /blocks");
                 break;
             default:
                 AddSystemMessage($"unknown command: /{command} — type /help");

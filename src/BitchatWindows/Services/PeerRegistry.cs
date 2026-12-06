@@ -34,6 +34,15 @@ public sealed class PeerRegistry
         }
     }
 
+    public bool TryFindBySigningKey(byte[] signingKey, out MeshPeer? peer)
+    {
+        lock (_gate)
+        {
+            peer = _peers.Values.FirstOrDefault(item => item.SigningPublicKey.SequenceEqual(signingKey));
+            return peer is not null;
+        }
+    }
+
     public static string Fingerprint(MeshPeer peer) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(peer.NoisePublicKey));
 }
 
