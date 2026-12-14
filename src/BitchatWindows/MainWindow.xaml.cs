@@ -28,8 +28,9 @@ public partial class MainWindow : Window
     private string? _geohashChannel;
     private NoiseSessionRegistry? _noiseSessions;
     private readonly NostrRelayProbe _relayProbe = new();
-    private readonly ObservableCollection<string> _messages = [];
-    private readonly Dictionary<string, List<string>> _roomHistory = new(StringComparer.OrdinalIgnoreCase);
+    public sealed record ChatLine(string Text, bool Mine);
+    private readonly ObservableCollection<ChatLine> _messages = [];
+    private readonly Dictionary<string, List<ChatLine>> _roomHistory = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PingRequest> _pendingPings = new(StringComparer.Ordinal);
     private readonly Queue<DateTimeOffset> _recentInboundPings = [];
     private readonly Dictionary<string, Queue<PendingSecurePayload>> _pendingPrivateMessages = new(StringComparer.Ordinal);
@@ -43,7 +44,8 @@ public partial class MainWindow : Window
         InitializeComponent();
         _preferences = _preferencesStore.Load();
         _preferences.Nickname = NormalizeNickname(_preferences.Nickname) ?? "Windows";
-        _preferences.ActiveRoom = NormalizeRoom(_preferences.ActiveRoom) ?? "bluetooth";
+        if (!IsGroupRoom(_preferences.ActiveRoom))
+            _preferences.ActiveRoom = NormalizeRoom(_preferences.ActiveRoom) ?? "bluetooth";
         UpdateRoomTitle();
         try
         {
@@ -101,13 +103,28 @@ public partial class MainWindow : Window
             await ExecuteCommandAsync(text);
             return;
         }
-        if (_identity is null) { DiagnosticLog.Write("Message not sent: protected identity unavailable"); return; }
-        var wireText = FormatRoomMessage(_preferences.ActiveRoom, text);
+        var room = _preferences.ActiveRoom;
+        if (_identity is null) { AddRoomMessage(room, $"You · {text}\nNot sent · Identity unavailable", true); return; }
+        if (IsGroupRoom(room))
+        {
+            if (_groupStore.TryGet(Convert.FromHexString(room[6..]), out var group) && group is not null)
+                await SendGroupTextAsync(group, text);
+            else AddRoomMessage(room, $"You · {text}\nNot sent · Group unavailable", true);
+            return;
+        }
+        if (room.StartsWith("geo-", StringComparison.OrdinalIgnoreCase))
+        {
+            if (room[4..].Equals(_geohashChannel, StringComparison.OrdinalIgnoreCase))
+                await SendGeohashMessageAsync(text);
+            else AddRoomMessage(room, $"You · {text}\nNot sent · Join this channel with /geo first", true);
+            return;
+        }
+        var wireText = FormatRoomMessage(room, text);
         var packet = new BitchatPacket(BitchatMessageType.Message, _identity.PeerId, null, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), System.Text.Encoding.UTF8.GetBytes(wireText), null, 7);
         var signed = _identity.PacketSigner.Sign(packet);
-        if (signed is null || !await BroadcastPacketAsync(signed)) { DiagnosticLog.Write("Message not sent: no BitChat BLE link available"); return; }
+        AddRoomMessage(room, $"You · {text}", true);
+        if (signed is null || !await BroadcastPacketAsync(signed)) { AddRoomMessage(room, "Not sent · Check your identity and Bluetooth connection"); return; }
         _gossipSync.Store(signed);
-        AddRoomMessage(_preferences.ActiveRoom, $"You  ·  {text}");
     }
 
     private async Task SendAnnounceAsync()
@@ -219,6 +236,7 @@ public partial class MainWindow : Window
         {
             var verified = Ed25519PacketSigner.Verify(packet, announce.SigningPublicKey);
             var peer = _peerRegistry.Upsert(packet.SenderId, announce, verified);
+            UpdateRoomTitle();
             DiagnosticLog.Write($"Peer announce: {peer.Nickname}, verified={peer.IsVerified}");
             if (IsBlocked(peer))
             {
@@ -476,12 +494,18 @@ public partial class MainWindow : Window
         {
             AddSystemMessage("usage: /gmsg <group-name|group-id> <message>"); return;
         }
-        var envelope = GroupMessagePayload.Seal(parts[1], Guid.NewGuid().ToString(), _preferences.Nickname, _identity.PacketSigner,
+        await SendGroupTextAsync(group, parts[1]);
+    }
+
+    private async Task SendGroupTextAsync(StoredGroup group, string text)
+    {
+        if (_identity is null) { AddSystemMessage("identity unavailable"); return; }
+        AddRoomMessage(GroupRoom(group), $"You · {text}", true);
+        var envelope = GroupMessagePayload.Seal(text, Guid.NewGuid().ToString(), _preferences.Nickname, _identity.PacketSigner,
             (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), group.GroupId, group.Epoch, group.Key);
         if (envelope?.Encode() is not { } payload) { AddSystemMessage("group message could not be encoded"); return; }
         var packet = new BitchatPacket(BitchatMessageType.GroupMessage, _identity.PeerId, null, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), payload, null, 7);
-        if (!await BroadcastPacketAsync(packet)) { AddSystemMessage("group message not sent: no BitChat BLE link available"); return; }
-        AddRoomMessage(GroupRoom(group), $"You  ·  {parts[1]}");
+        if (!await BroadcastPacketAsync(packet)) AddRoomMessage(GroupRoom(group), "Not sent · Check your Bluetooth connection");
     }
 
     private async Task InviteToGroupAsync(string arguments)
@@ -542,6 +566,8 @@ public partial class MainWindow : Window
     }
 
     private static string GroupRoom(StoredGroup group) => "group-" + Convert.ToHexString(group.GroupId).ToLowerInvariant();
+    private static bool IsGroupRoom(string? room) => room is { Length: 38 } &&
+        room.StartsWith("group-", StringComparison.OrdinalIgnoreCase) && room[6..].All(Uri.IsHexDigit);
 
     private async Task SendHandshakeReplyAndFlushAsync(BitchatPacket reply, byte[] peerId)
     {
@@ -584,6 +610,7 @@ public partial class MainWindow : Window
                 var nickname = NormalizeNickname(argument);
                 if (nickname is null) { AddSystemMessage("usage: /id <1–32 character name>"); break; }
                 _preferences.Nickname = nickname;
+                UpdateRoomTitle();
                 _preferencesStore.Save(_preferences);
                 AddSystemMessage($"display ID changed to {nickname}");
                 await SendAnnounceAsync();
@@ -713,6 +740,8 @@ public partial class MainWindow : Window
     private async Task SendGeohashMessageAsync(string content)
     {
         if (_nostrTransport is null || string.IsNullOrWhiteSpace(_geohashChannel)) { AddSystemMessage("join a geohash first: /geo <geohash>"); return; }
+        var channel = _geohashChannel;
+        AddRoomMessage("geo-" + channel, $"You · {content.Trim()}", true);
         try
         {
             // A relay can close an otherwise healthy WebSocket at any time.
@@ -721,12 +750,11 @@ public partial class MainWindow : Window
             if (!_nostrTransport.IsConnected)
             {
                 await _nostrTransport.ConnectAsync();
-                await _nostrTransport.SubscribeAsync(_geohashChannel);
+                await _nostrTransport.SubscribeAsync(channel);
             }
-            await _nostrTransport.PublishAsync(_geohashChannel, _preferences.Nickname, content.Trim());
-            AddRoomMessage("geo-" + _geohashChannel, $"[geo] You  ·  {content.Trim()}");
+            await _nostrTransport.PublishAsync(channel, _preferences.Nickname, content.Trim());
         }
-        catch (Exception ex) { DiagnosticLog.Write($"Nostr geohash publish failed: {ex.Message}"); AddSystemMessage("Nostr geohash message was not sent"); }
+        catch (Exception ex) { DiagnosticLog.Write($"Nostr geohash publish failed: {ex.Message}"); AddRoomMessage("geo-" + channel, "Relay delivery unconfirmed"); }
     }
 
     private void Unblock(string argument)
@@ -756,10 +784,46 @@ public partial class MainWindow : Window
         AddSystemMessage($"joined #{room}");
     }
 
-    private void UpdateRoomTitle() => RoomTitle.Text = "# " + _preferences.ActiveRoom;
-
-    private void AddRoomMessage(string room, string line)
+    private void UpdateRoomTitle()
     {
+        var room = _preferences.ActiveRoom;
+        var group = _groupStore.Snapshot().FirstOrDefault(g => GroupRoom(g) == room);
+        RoomTitle.Content = room == "bluetooth" ? "⌁ mesh" : "# " + (group?.Name ?? (room.StartsWith("geo-") ? room[4..] : room));
+        RoomTitle.Foreground = room == "bluetooth" ? System.Windows.Media.Brushes.DeepSkyBlue : System.Windows.Media.Brushes.LightGreen;
+        IdentityButton.Content = "/@" + _preferences.Nickname;
+        PeersButton.Content = "♧ " + _peerRegistry.Snapshot().Count(p => p.IsVerified && !IsBlocked(p));
+    }
+
+    private void Prefill(string command)
+    {
+        if (MessageInput.Text.Length != 0) { MessageInput.Focus(); return; }
+        MessageInput.Text = command;
+        MessageInput.Focus();
+        MessageInput.CaretIndex = command.Length;
+    }
+
+    private void Identity_Click(object sender, RoutedEventArgs e) => Prefill("/id ");
+    private async void Peers_Click(object sender, RoutedEventArgs e) => await ExecuteCommandAsync("/who");
+    private void Room_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = new System.Windows.Controls.ContextMenu { PlacementTarget = RoomTitle, Style = (Style)FindResource("ChannelMenu") };
+        void Add(string label, Action action)
+        {
+            var item = new System.Windows.Controls.MenuItem { Header = label };
+            item.Click += (_, _) => action();
+            menu.Items.Add(item);
+        }
+        Add("Bluetooth mesh", () => SwitchRoom("bluetooth"));
+        Add("Location channel (geohash)…", () => Prefill("/geo "));
+        Add("Join a room…", () => Prefill("/join "));
+        foreach (var group in _groupStore.Snapshot())
+            Add("# " + group.Name, () => SwitchRoom(GroupRoom(group)));
+        menu.IsOpen = true;
+    }
+
+    private void AddRoomMessage(string room, string text, bool mine = false)
+    {
+        var line = new ChatLine(text, mine);
         if (!_roomHistory.TryGetValue(room, out var history)) _roomHistory[room] = history = [];
         history.Add(line);
         if (history.Count > 500) history.RemoveRange(0, history.Count - 500);
